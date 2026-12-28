@@ -30,4 +30,6 @@ result types precise while allowing shared code to depend on
 `SmsDeliveryStatusReader`, `SmsMessageScheduler`, or `SmsPackScheduler` as
 appropriate. SMS.ir and Faraz SMS raw and bulk inputs deliberately omit
 Kavenegar-only `sender`, `localId`, and `tag` fields; Zod rejects those fields
-at runtime too.
+at runtime too. For Faraz SMS, `getDeliveryStatus` reads the first page of
+`/ws/v1/send_request/{id}/items` per send-request ID; use `getSendRequestItems`
+with `page` and `limit` to inspect multi-page bulk sends.

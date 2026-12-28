@@ -102,12 +102,14 @@ await sms.sendTemplate({
 ```
 
 Faraz SMS authenticates with the `Api-Key` header and sends JSON to
-`https://api.farazsms.com`. Raw and bulk contracts use the configured
-`lineNumber` and `numberFormat` (`english` by default). Recipients may be local
-`09…` numbers or `+98` numbers, which the adapter converts to the local form.
-Pattern/`sendTemplate` requests use a panel pattern `code` and named
-`attributes`. Faraz SMS raw and bulk contracts reject unsupported `sender`,
-`localId`, and `tag` fields at runtime.
+`https://api.farazsms.com` (pass `baseUrl` if you use `https://api.iranpayamak.com`).
+Raw and bulk contracts use the configured `lineNumber` and `numberFormat` (`english` by
+default). Recipients may be local `09…` numbers or `+98` numbers, which the adapter
+converts to the local form. Pattern/`sendTemplate` requests use a panel pattern `code`
+and named `attributes`. Faraz SMS raw and bulk contracts reject unsupported `sender`,
+`localId`, and `tag` fields at runtime. `getDeliveryStatus` reads the first page of
+`/ws/v1/send_request/{id}/items` for each send-request ID; use `getSendRequestItems`
+with `page` and `limit` for larger batches.
 
 ## Capability surface
 

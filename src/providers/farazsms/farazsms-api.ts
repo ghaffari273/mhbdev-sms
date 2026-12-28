@@ -15,6 +15,12 @@ type FarazSmsPayload = Readonly<{
 	data?: unknown;
 }>;
 
+const TERMINAL_SEND_FAILURE_STATUSES = new Set([
+	"insufficient-balance",
+	"cancelled",
+	"rejected",
+]);
+
 const stringLikeSchema = z.union([z.string(), z.number().finite()]);
 const payloadSchema = z
 	.object({
@@ -116,7 +122,7 @@ export function parseFarazSmsPayload(
 	}
 	const message = messageValue(parsed.data.message);
 	if (!response.ok || parsed.data.status !== "success") {
-		throw new FarazSmsError(message ?? "Faraz SMS rejected the request", {
+		throw new FarazSmsError(message || "Faraz SMS rejected the request", {
 			httpStatus: response.status,
 			providerStatus: parsed.data.status,
 			retryable: response.status === 429 || response.status >= 500,
@@ -141,8 +147,20 @@ export function parseFarazSmsSendResult(
 	rawResponse: string,
 ): FarazSmsSendResult {
 	const payload = parseFarazSmsPayload(response, rawResponse);
-	const data = parseSendData(payload.data);
-	const messageId = stringValue(data.id, "id");
+	const data = parseSendData(payload.data, response.status);
+	const messageId = stringValue(data.id, "id", response.status);
+	if (data.status !== undefined && TERMINAL_SEND_FAILURE_STATUSES.has(data.status)) {
+		throw new FarazSmsError(
+			payload.message ||
+				`Faraz SMS rejected the send request with status "${data.status}"`,
+			{
+				httpStatus: response.status,
+				providerStatus: data.status,
+				retryable: data.status === "insufficient-balance",
+				deliveryOutcome: "rejected",
+			},
+		);
+	}
 	const scheduled = typeof data.schedule === "string" && data.schedule.length > 0;
 	return {
 		provider: "farazsms",
@@ -161,30 +179,64 @@ export function parseFarazSmsLikeToLikeResult(
 	rawResponse: string,
 ): readonly FarazSmsSendResult[] {
 	const payload = parseFarazSmsPayload(response, rawResponse);
-	if (!Array.isArray(payload.data))
-		throw new FarazSmsError("Faraz SMS response omitted peer-to-peer data");
-	return payload.data.map((entry, index) => {
+	if (!Array.isArray(payload.data)) {
+		throw new FarazSmsError("Faraz SMS response omitted peer-to-peer data", {
+			httpStatus: response.status,
+			deliveryOutcome: "unknown",
+		});
+	}
+	const parsedEntries = payload.data.map((entry) => {
 		const parsed = likeToLikeEntrySchema.safeParse(entry);
 		if (!parsed.success) {
 			throw new FarazSmsError("Faraz SMS returned an invalid peer-to-peer entry", {
+				httpStatus: response.status,
 				cause: parsed.error,
+				deliveryOutcome: "unknown",
 			});
 		}
-		if (typeof parsed.data === "string") {
-			throw new FarazSmsError(parsed.data || "Faraz SMS rejected a peer-to-peer entry");
+		return parsed.data;
+	});
+	const results: FarazSmsSendResult[] = [];
+	const failures: Array<{ message: string; status?: string }> = [];
+	for (const [index, entry] of parsedEntries.entries()) {
+		if (typeof entry === "string") {
+			failures.push({ message: entry || "Faraz SMS rejected a peer-to-peer entry" });
+			continue;
 		}
-		const data = typeof parsed.data === "number" ? { id: parsed.data } : parsed.data;
-		const messageId = stringValue(data.id, "id");
+		const data = typeof entry === "number" ? { id: entry } : entry;
+		const messageId = stringValue(data.id, "id", response.status);
+		if (data.status !== undefined && TERMINAL_SEND_FAILURE_STATUSES.has(data.status)) {
+			failures.push({
+				message:
+					payload.message ||
+					`Faraz SMS rejected a peer-to-peer entry with status "${data.status}"`,
+				status: data.status,
+			});
+			continue;
+		}
 		const scheduled = typeof data.schedule === "string" && data.schedule.length > 0;
-		return {
+		results.push({
 			provider: "farazsms" as const,
 			messageId,
 			status: scheduled ? "scheduled" : "accepted",
 			batchId: messageId,
 			...(data.status === undefined ? {} : { providerStatus: data.status }),
 			...(index === 0 && payload.message ? { providerMessage: payload.message } : {}),
-		};
-	});
+		});
+	}
+	const firstFailure = failures[0];
+	if (firstFailure) {
+		const hasAccepted = results.length > 0;
+		const allInsufficientBalance =
+			!hasAccepted && failures.every((item) => item.status === "insufficient-balance");
+		throw new FarazSmsError(firstFailure.message, {
+			httpStatus: response.status,
+			providerStatus: firstFailure.status ?? payload.status,
+			retryable: allInsufficientBalance,
+			deliveryOutcome: hasAccepted ? "unknown" : "rejected",
+		});
+	}
+	return results;
 }
 
 export function parseFarazSmsSendRequests(
@@ -196,8 +248,9 @@ export function parseFarazSmsSendRequests(
 		pagedSchema,
 		payload.data,
 		"Faraz SMS response omitted send-request data",
+		response.status,
 	);
-	return page.data.map((value) => parseSendRequest(value));
+	return page.data.map((value) => parseSendRequest(value, response.status));
 }
 
 export function parseFarazSmsSendRequest(
@@ -210,10 +263,11 @@ export function parseFarazSmsSendRequest(
 			sendRequestDetailSchema,
 			payload.data,
 			"Faraz SMS response omitted send-request data",
+			response.status,
 		);
-		return parseSendRequest(detail.sendRequest);
+		return parseSendRequest(detail.sendRequest, response.status);
 	}
-	return parseSendRequest(payload.data);
+	return parseSendRequest(payload.data, response.status);
 }
 
 export function parseFarazSmsSendRequestItems(
@@ -225,17 +279,19 @@ export function parseFarazSmsSendRequestItems(
 		pagedSchema,
 		payload.data,
 		"Faraz SMS response omitted send-request item data",
+		response.status,
 	);
 	return page.data.map((value) => {
 		const entry = parseFarazSmsData(
 			sendRequestItemSchema,
 			value,
 			"Faraz SMS returned an invalid send-request item",
+			response.status,
 		);
 		return {
-			id: stringValue(entry.id, "id"),
-			requestId: stringValue(entry.request_id, "request_id"),
-			recipient: stringValue(entry.destination, "destination"),
+			id: stringValue(entry.id, "id", response.status),
+			requestId: stringValue(entry.request_id, "request_id", response.status),
+			recipient: stringValue(entry.destination, "destination", response.status),
 			status: entry.status,
 			...(typeof entry.text === "string" ? { message: entry.text } : {}),
 			...(typeof entry.status_text === "string" ? { statusText: entry.status_text } : {}),
@@ -252,8 +308,11 @@ export function parseFarazSmsInbox(
 		pagedSchema,
 		payload.data,
 		"Faraz SMS response omitted inbox data",
+		response.status,
 	);
-	const items = page.data.map((value, index) => parseInboxMessage(value, index));
+	const items = page.data.map((value, index) =>
+		parseInboxMessage(value, index, response.status),
+	);
 	return {
 		items,
 		...(page.current_page === undefined ? {} : { pageNumber: page.current_page }),
@@ -261,25 +320,34 @@ export function parseFarazSmsInbox(
 	};
 }
 
-function parseSendData(value: unknown): z.output<typeof sendDataSchema> {
+function parseSendData(
+	value: unknown,
+	httpStatus?: number,
+): z.output<typeof sendDataSchema> {
 	if (typeof value === "number" || typeof value === "string") {
 		return { id: value };
 	}
-	return parseFarazSmsData(sendDataSchema, value, "Faraz SMS response omitted send data");
+	return parseFarazSmsData(
+		sendDataSchema,
+		value,
+		"Faraz SMS response omitted send data",
+		httpStatus,
+	);
 }
 
-function parseSendRequest(value: unknown): FarazSmsSendRequest {
+function parseSendRequest(value: unknown, httpStatus?: number): FarazSmsSendRequest {
 	const entry = parseFarazSmsData(
 		sendRequestSchema,
 		value,
 		"Faraz SMS returned an invalid send request",
+		httpStatus,
 	);
 	const lineNumber =
 		entry.line?.number === undefined
 			? undefined
-			: stringValue(entry.line.number, "line.number");
+			: stringValue(entry.line.number, "line.number", httpStatus);
 	return {
-		id: stringValue(entry.id, "id"),
+		id: stringValue(entry.id, "id", httpStatus),
 		type: entry.type,
 		status: entry.status,
 		...(entry.schedule === undefined ? {} : { schedule: entry.schedule }),
@@ -288,22 +356,27 @@ function parseSendRequest(value: unknown): FarazSmsSendRequest {
 	};
 }
 
-function parseInboxMessage(value: unknown, index: number): FarazSmsReceivedMessage {
+function parseInboxMessage(
+	value: unknown,
+	index: number,
+	httpStatus?: number,
+): FarazSmsReceivedMessage {
 	const entry = parseFarazSmsData(
 		inboxMessageSchema,
 		value,
 		"Faraz SMS returned an invalid inbox message",
+		httpStatus,
 	);
 	const receivedAt = entry.recievedAt ?? entry.receivedAt;
 	const date = receivedAt === undefined ? undefined : Date.parse(receivedAt);
 	return {
 		messageId:
 			entry.id === undefined
-				? `${stringValue(entry.from, "from")}:${receivedAt ?? String(index)}`
-				: stringValue(entry.id, "id"),
+				? `${stringValue(entry.from, "from", httpStatus)}:${receivedAt ?? String(index)}`
+				: stringValue(entry.id, "id", httpStatus),
 		message: entry.text,
-		sender: stringValue(entry.from, "from"),
-		recipient: stringValue(entry.to, "to"),
+		sender: stringValue(entry.from, "from", httpStatus),
+		recipient: stringValue(entry.to, "to", httpStatus),
 		...(date === undefined || Number.isNaN(date)
 			? {}
 			: { date: Math.floor(date / 1_000) }),
@@ -314,23 +387,35 @@ function parseFarazSmsData<TSchema extends z.ZodType>(
 	schema: TSchema,
 	value: unknown,
 	message: string,
+	httpStatus?: number,
 ): z.output<TSchema> {
 	const result = schema.safeParse(value);
-	if (!result.success) throw new FarazSmsError(message, { cause: result.error });
+	if (!result.success) {
+		throw new FarazSmsError(message, {
+			cause: result.error,
+			...(httpStatus === undefined ? {} : { httpStatus }),
+		});
+	}
 	return result.data;
 }
 
-function stringValue(value: unknown, field: string): string {
+function stringValue(value: unknown, field: string, httpStatus?: number): string {
 	const result =
 		typeof value === "string" || typeof value === "number" ? String(value) : undefined;
-	if (!result) throw new FarazSmsError(`Faraz SMS response omitted ${field}`);
+	if (!result?.trim()) {
+		throw new FarazSmsError(`Faraz SMS response omitted ${field}`, {
+			...(httpStatus === undefined ? {} : { httpStatus }),
+		});
+	}
 	return result;
 }
 
 function messageValue(value: unknown): string | undefined {
 	if (typeof value === "string") return value;
 	if (Array.isArray(value)) {
-		const parts = value.filter((item): item is string => typeof item === "string");
+		const parts = value.filter(
+			(item): item is string => typeof item === "string" && item.trim().length > 0,
+		);
 		return parts.length === 0 ? undefined : parts.join("; ");
 	}
 	return undefined;

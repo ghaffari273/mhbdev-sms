@@ -168,6 +168,7 @@ export class FarazSmsProvider
 		if (results.length !== input.recipients.length) {
 			throw new FarazSmsError(
 				"Faraz SMS response returned a peer count that does not match the recipients",
+				{ httpStatus: response.status, deliveryOutcome: "unknown" },
 			);
 		}
 		const messages = results.map((result, index) => ({

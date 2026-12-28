@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 
 import type { SmsHttpFetcher } from "../src/contracts/http";
+import { FarazSmsError } from "../src/errors/farazsms-error";
+import { SmsProviderPool } from "../src/pool/sms-provider-pool";
 import { FarazSmsProvider } from "../src/providers/farazsms/farazsms-provider";
 
 function response(body: unknown, status = 200): Response {
@@ -329,5 +331,183 @@ describe("FarazSmsProvider", () => {
 
 		expect(result.status).toBe("scheduled");
 		expect(JSON.parse(body).schedule).toBe("2026-03-20 13:30:00");
+	});
+
+	it("falls back cleanly when Faraz SMS returns an empty error message", async () => {
+		const provider = new FarazSmsProvider({
+			apiKey: "secret-key",
+			lineNumber: "90008361",
+			fetcher: async () => response({ status: "error", message: "", data: null }, 401),
+		});
+
+		await expect(
+			provider.sendMessage({ recipient: "09121234567", message: "hello" }),
+		).rejects.toMatchObject({
+			name: "FarazSmsError",
+			message: "Faraz SMS rejected the request",
+			httpStatus: 401,
+			providerStatus: "error",
+			deliveryOutcome: "rejected",
+			retryable: false,
+		});
+	});
+
+	it("rejects terminal send failure statuses and preserves retry metadata", async () => {
+		const insufficient = new FarazSmsProvider({
+			apiKey: "secret-key",
+			lineNumber: "90008361",
+			fetcher: async () =>
+				response({
+					status: "success",
+					message: "",
+					data: { id: 1, type: "simple", status: "insufficient-balance" },
+				}),
+		});
+		const rejected = new FarazSmsProvider({
+			apiKey: "secret-key",
+			lineNumber: "90008361",
+			fetcher: async () =>
+				response({
+					status: "success",
+					message: "",
+					data: { id: 2, type: "simple", status: "rejected" },
+				}),
+		});
+
+		await expect(
+			insufficient.sendMessage({ recipient: "09121234567", message: "hello" }),
+		).rejects.toMatchObject({
+			name: "FarazSmsError",
+			httpStatus: 200,
+			providerStatus: "insufficient-balance",
+			deliveryOutcome: "rejected",
+			retryable: true,
+		});
+		await expect(
+			rejected.sendTemplate({
+				recipient: "09121234567",
+				code: "otp-pattern",
+				attributes: { code: "123456" },
+			}),
+		).rejects.toMatchObject({
+			name: "FarazSmsError",
+			httpStatus: 200,
+			providerStatus: "rejected",
+			deliveryOutcome: "rejected",
+			retryable: false,
+		});
+	});
+
+	it("marks mixed peer-to-peer failures as unknown outcome and pure failures as rejected", async () => {
+		const mixed = new FarazSmsProvider({
+			apiKey: "secret-key",
+			lineNumber: "90008361",
+			fetcher: async () =>
+				response({
+					status: "success",
+					message: "",
+					data: [
+						"invalid peer",
+						{ id: 12, type: "peer-to-peer", status: "in-queue", schedule: null },
+					],
+				}),
+		});
+		const allRejected = new FarazSmsProvider({
+			apiKey: "secret-key",
+			lineNumber: "90008361",
+			fetcher: async () =>
+				response({
+					status: "success",
+					message: "",
+					data: ["invalid one", "invalid two"],
+				}),
+		});
+
+		await expect(
+			mixed.sendLikeToLike({
+				recipients: ["09120000000", "09120000002"],
+				messages: ["one", "two"],
+			}),
+		).rejects.toMatchObject({
+			name: "FarazSmsError",
+			httpStatus: 200,
+			deliveryOutcome: "unknown",
+			retryable: false,
+		});
+		await expect(
+			allRejected.sendLikeToLike({
+				recipients: ["09120000000", "09120000002"],
+				messages: ["one", "two"],
+			}),
+		).rejects.toMatchObject({
+			name: "FarazSmsError",
+			httpStatus: 200,
+			deliveryOutcome: "rejected",
+			retryable: false,
+		});
+	});
+
+	it("fails over in SmsProviderPool on insufficient balance", async () => {
+		const faraz = new FarazSmsProvider({
+			apiKey: "secret-key",
+			lineNumber: "90008361",
+			fetcher: async () =>
+				response({
+					status: "success",
+					message: "",
+					data: { id: 10, type: "simple", status: "insufficient-balance" },
+				}),
+		});
+		const pool = new SmsProviderPool({
+			providers: [
+				{
+					name: "farazsms",
+					priority: 1,
+					sendMessage: (message) =>
+						faraz.sendMessage({
+							recipient: message.recipient,
+							message: message.message,
+						}),
+				},
+				{
+					name: "backup",
+					priority: 2,
+					sendMessage: async () => ({
+						provider: "backup",
+						messageId: "backup-1",
+						status: "accepted",
+					}),
+				},
+			],
+		});
+
+		const result = await pool.sendMessage({
+			recipient: "09121234567",
+			message: "hello",
+		});
+		expect(result.provider).toBe("backup");
+		expect(result.messageId).toBe("backup-1");
+	});
+
+	it("rejects whitespace-only response identifiers", async () => {
+		const provider = new FarazSmsProvider({
+			apiKey: "secret-key",
+			lineNumber: "90008361",
+			fetcher: async () =>
+				response({
+					status: "success",
+					message: "",
+					data: { id: "   ", type: "simple", status: "in-queue" },
+				}),
+		});
+
+		let error: unknown;
+		try {
+			await provider.sendMessage({ recipient: "09121234567", message: "hello" });
+		} catch (value) {
+			error = value;
+		}
+		expect(error).toBeInstanceOf(FarazSmsError);
+		expect((error as FarazSmsError).httpStatus).toBe(200);
 	});
 });
